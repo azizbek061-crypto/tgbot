@@ -1,6 +1,7 @@
 """Telegram monitoring bot: Business (shaxsiy chatlar) + guruhlar. PostgreSQL + Render."""
 import asyncio
 import html
+import logging
 import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -9,8 +10,12 @@ import asyncpg
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BusinessMessagesDeleted, Message
+from aiogram.filters import CommandStart
+from aiogram.types import BusinessConnection, BusinessMessagesDeleted, Message
 from aiohttp import web
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("monitor")
 
 TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
@@ -93,6 +98,32 @@ async def notify_edit(m: Message):
     await save(m)
 
 
+@dp.update.outer_middleware()
+async def log_updates(handler, event, data):
+    log.info("update received: %s", event.event_type)
+    return await handler(event, data)
+
+
+@dp.business_connection()
+async def on_connection(c: BusinessConnection):
+    log.info("business connection: user=%s enabled=%s", c.user.id, c.is_enabled)
+    await bot.send_message(
+        OWNER_ID,
+        f"🔗 Business ulanish: {esc(c.user.full_name)} | "
+        f"{'yoqildi ✅' if c.is_enabled else 'o`chirildi ❌'}",
+    )
+
+
+@dp.message(CommandStart())
+async def on_start(m: Message):
+    if m.chat.type == "private":
+        await m.answer(
+            "✅ Bot ishlayapti.\n"
+            f"Sizning ID: <code>{m.from_user.id}</code>\n"
+            f"OWNER_ID sozlangan: {'ha ✅' if m.from_user.id == OWNER_ID else 'yo`q ❌'}"
+        )
+
+
 @dp.business_message()
 async def on_business_message(m: Message):
     await save(m)
@@ -157,6 +188,12 @@ async def main():
             text TEXT, kind TEXT, file_id TEXT, sent_at TEXT,
             PRIMARY KEY (chat_id, message_id))""")
     await start_health_server()
+    me = await bot.get_me()
+    log.info("Bot started as @%s (id=%s)", me.username, me.id)
+    try:
+        await bot.send_message(OWNER_ID, f"✅ Bot ishga tushdi: @{me.username}")
+    except Exception as e:
+        log.error("Owner'ga xabar yuborib bo'lmadi: %s", e)
     await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
