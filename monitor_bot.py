@@ -1,4 +1,10 @@
-"""Telegram monitoring bot: Business (shaxsiy chatlar) + guruhlar. PostgreSQL + Render."""
+"""
+Telegram monitoring bot (ko'p foydalanuvchili)
+- Shaxsiy chatlar: Telegram Business (botni ulagan odamda Premium kerak)
+- Guruhlar: yozilgan/tahrirlangan (o'chirilganini Bot API bildirmaydi)
+Har bir foydalanuvchi bildirishnomani faqat o'z chatlari bo'yicha oladi.
+PostgreSQL + Render.
+"""
 import asyncio
 import html
 import logging
@@ -7,34 +13,49 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import asyncpg
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
-from aiogram.types import BusinessConnection, BusinessMessagesDeleted, Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BusinessConnection,
+    BusinessMessagesDeleted,
+    ChatMemberUpdated,
+    Message,
+)
 from aiohttp import web
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("monitor")
 
 TOKEN = os.environ["BOT_TOKEN"]
-OWNER_ID = int(os.environ["OWNER_ID"])
 DATABASE_URL = os.environ["DATABASE_URL"]
+ADMIN_ID = int(os.environ["OWNER_ID"]) if os.environ.get("OWNER_ID") else None
 PORT = int(os.environ.get("PORT", "10000"))
-TZ = ZoneInfo("Asia/Tashkent")
+TZ = ZoneInfo(os.environ.get("TZ_NAME", "Asia/Tashkent"))
+RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "30"))
 MEDIA = ("video", "voice", "video_note", "audio", "document", "sticker", "animation")
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 pool: asyncpg.Pool = None  # type: ignore
+conn_cache: dict[str, int] = {}
 
 
+# ---------- yordamchi funksiyalar ----------
 def fmt(dt: datetime) -> str:
     return dt.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def esc(s) -> str:
     return html.escape(str(s or ""))[:3000]
+
+
+async def safe_send(chat_id: int, text: str):
+    try:
+        await bot.send_message(chat_id, text)
+    except Exception as e:
+        log.warning("Xabar yuborib bo'lmadi (%s): %s", chat_id, e)
 
 
 def extract(m: Message) -> dict:
@@ -49,53 +70,95 @@ def extract(m: Message) -> dict:
                 break
     u = m.from_user
     return dict(
-        chat_id=m.chat.id, message_id=m.message_id,
+        chat_id=m.chat.id,
+        message_id=m.message_id,
         chat_title=m.chat.title or m.chat.full_name or str(m.chat.id),
-        user_id=u.id if u else None, user_name=u.full_name if u else "?",
-        username=u.username if u else None, text=m.text or m.caption or "",
-        kind=kind, file_id=file_id, sent_at=fmt(m.date),
+        user_id=u.id if u else None,
+        user_name=u.full_name if u else "?",
+        username=u.username if u else None,
+        text=m.text or m.caption or "",
+        kind=kind,
+        file_id=file_id,
+        sent_at=fmt(m.date),
     )
 
 
-async def save(m: Message):
+async def save(owner_id: int, m: Message):
     d = extract(m)
     await pool.execute(
-        """INSERT INTO msgs (chat_id,message_id,chat_title,user_id,user_name,username,
-                             text,kind,file_id,sent_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-           ON CONFLICT (chat_id,message_id) DO UPDATE
+        """INSERT INTO messages (owner_id,chat_id,message_id,chat_title,user_id,user_name,
+                                 username,text,kind,file_id,sent_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           ON CONFLICT (owner_id,chat_id,message_id) DO UPDATE
            SET text=EXCLUDED.text, kind=EXCLUDED.kind, file_id=EXCLUDED.file_id""",
-        d["chat_id"], d["message_id"], d["chat_title"], d["user_id"], d["user_name"],
-        d["username"], d["text"], d["kind"], d["file_id"], d["sent_at"],
+        owner_id, d["chat_id"], d["message_id"], d["chat_title"], d["user_id"],
+        d["user_name"], d["username"], d["text"], d["kind"], d["file_id"], d["sent_at"],
     )
 
 
-async def get(chat_id: int, message_id: int):
+async def get(owner_id: int, chat_id: int, message_id: int):
     return await pool.fetchrow(
-        "SELECT * FROM msgs WHERE chat_id=$1 AND message_id=$2", chat_id, message_id
+        "SELECT * FROM messages WHERE owner_id=$1 AND chat_id=$2 AND message_id=$3",
+        owner_id, chat_id, message_id,
     )
 
 
 def header(icon, title, chat, uid, name, username, sent_at):
     uname = f"@{esc(username)}" if username else "yo'q"
-    return (f"{icon} <b>{title}</b>\n👤 Kim: {esc(name)} ({uname}, ID: {uid})\n"
-            f"💬 Chat: {esc(chat)}\n🕐 Yozilgan: {sent_at}\n")
+    return (
+        f"{icon} <b>{title}</b>\n👤 Kim: {esc(name)} ({uname}, ID: {uid})\n"
+        f"💬 Chat: {esc(chat)}\n🕐 Yozilgan: {sent_at}\n"
+    )
 
 
-async def notify_edit(m: Message):
-    old = await get(m.chat.id, m.message_id)
+async def notify_edit(owner_id: int, m: Message):
+    old = await get(owner_id, m.chat.id, m.message_id)
     new = extract(m)
     old_text = old["text"] if old else "(bazada yo'q)"
     sent_at = old["sent_at"] if old else new["sent_at"]
     edited_at = fmt(m.edit_date) if m.edit_date else fmt(datetime.now(TZ))
-    await bot.send_message(
-        OWNER_ID,
+    await safe_send(
+        owner_id,
         header("✏️", "Xabar tahrirlandi", new["chat_title"], new["user_id"],
                new["user_name"], new["username"], sent_at)
         + f"🕐 Tahrirlangan: {edited_at}\n\n<b>Eski:</b> {esc(old_text)}\n"
           f"<b>Yangi:</b> {esc(new['text'])}",
     )
-    await save(m)
+    await save(owner_id, m)
+
+
+# ---------- Business ulanishlari ----------
+async def upsert_connection(c: BusinessConnection):
+    await pool.execute(
+        """INSERT INTO connections (connection_id, owner_id, user_name, enabled)
+           VALUES ($1,$2,$3,$4)
+           ON CONFLICT (connection_id) DO UPDATE
+           SET owner_id=EXCLUDED.owner_id, user_name=EXCLUDED.user_name,
+               enabled=EXCLUDED.enabled""",
+        c.id, c.user_chat_id, c.user.full_name, c.is_enabled,
+    )
+
+
+async def owner_of(conn_id: str | None) -> int | None:
+    if not conn_id:
+        return None
+    if conn_id in conn_cache:
+        return conn_cache[conn_id]
+    row = await pool.fetchrow(
+        "SELECT owner_id FROM connections WHERE connection_id=$1", conn_id
+    )
+    if row:
+        owner = row["owner_id"]
+    else:
+        try:
+            c = await bot.get_business_connection(conn_id)
+            await upsert_connection(c)
+            owner = c.user_chat_id
+        except Exception as e:
+            log.warning("Ulanish egasini aniqlab bo'lmadi: %s", e)
+            return None
+    conn_cache[conn_id] = owner
+    return owner
 
 
 @dp.update.outer_middleware()
@@ -106,67 +169,153 @@ async def log_updates(handler, event, data):
 
 @dp.business_connection()
 async def on_connection(c: BusinessConnection):
-    log.info("business connection: user=%s enabled=%s", c.user.id, c.is_enabled)
-    await bot.send_message(
-        OWNER_ID,
-        f"🔗 Business ulanish: {esc(c.user.full_name)} | "
-        f"{'yoqildi ✅' if c.is_enabled else 'o`chirildi ❌'}",
-    )
-
-
-@dp.message(CommandStart())
-async def on_start(m: Message):
-    if m.chat.type == "private":
-        await m.answer(
-            "✅ Bot ishlayapti.\n"
-            f"Sizning ID: <code>{m.from_user.id}</code>\n"
-            f"OWNER_ID sozlangan: {'ha ✅' if m.from_user.id == OWNER_ID else 'yo`q ❌'}"
+    await upsert_connection(c)
+    if c.is_enabled:
+        conn_cache[c.id] = c.user_chat_id
+        await safe_send(
+            c.user_chat_id,
+            "🔗 Ulanish yoqildi ✅\nEndi shaxsiy chatlaringizdagi tahrirlangan va "
+            "o'chirilgan xabarlar haqida shu yerga xabar beraman.\n"
+            "Ma'lumot: /start",
         )
+    else:
+        conn_cache.pop(c.id, None)
+        await safe_send(c.user_chat_id, "🔌 Ulanish o'chirildi ❌")
 
 
 @dp.business_message()
 async def on_business_message(m: Message):
-    await save(m)
+    owner = await owner_of(m.business_connection_id)
+    if owner:
+        await save(owner, m)
 
 
 @dp.edited_business_message()
 async def on_business_edit(m: Message):
-    await notify_edit(m)
+    owner = await owner_of(m.business_connection_id)
+    if owner:
+        await notify_edit(owner, m)
 
 
 @dp.deleted_business_messages()
 async def on_business_delete(ev: BusinessMessagesDeleted):
+    owner = await owner_of(ev.business_connection_id)
+    if not owner:
+        return
     for mid in ev.message_ids:
-        row = await get(ev.chat.id, mid)
+        row = await get(owner, ev.chat.id, mid)
         if not row:
-            await bot.send_message(
-                OWNER_ID,
-                f"🗑 <b>Xabar o'chirildi</b>\n💬 Chat: {esc(ev.chat.full_name or ev.chat.title)}\n"
-                f"(xabar bazada topilmadi, ID: {mid})")
+            await safe_send(
+                owner,
+                f"🗑 <b>Xabar o'chirildi</b>\n💬 Chat: "
+                f"{esc(ev.chat.full_name or ev.chat.title)}\n"
+                f"(xabar bazada topilmadi, ID: {mid})",
+            )
             continue
-        await bot.send_message(
-            OWNER_ID,
+        await safe_send(
+            owner,
             header("🗑", "Xabar o'chirildi", row["chat_title"], row["user_id"],
                    row["user_name"], row["username"], row["sent_at"])
             + f"🕐 O'chirilgan: {fmt(datetime.now(TZ))}\n\n"
-              f"<b>Matn:</b> {esc(row['text']) or '(matnsiz)'}")
+              f"<b>Matn:</b> {esc(row['text']) or '(matnsiz)'}",
+        )
         if row["file_id"]:
             try:
-                await getattr(bot, f"send_{row['kind']}")(OWNER_ID, row["file_id"])
+                await getattr(bot, f"send_{row['kind']}")(owner, row["file_id"])
             except Exception as e:
-                await bot.send_message(OWNER_ID, f"Faylni qayta yuborib bo'lmadi: {esc(e)}")
+                await safe_send(owner, f"Faylni qayta yuborib bo'lmadi: {esc(e)}")
+
+
+# ---------- Guruhlar ----------
+@dp.my_chat_member()
+async def on_my_chat_member(ev: ChatMemberUpdated):
+    if ev.chat.type not in ("group", "supergroup"):
+        return
+    status = ev.new_chat_member.status
+    if status in ("member", "administrator"):
+        await pool.execute(
+            """INSERT INTO group_owners (chat_id, owner_id, title) VALUES ($1,$2,$3)
+               ON CONFLICT (chat_id) DO UPDATE
+               SET owner_id=EXCLUDED.owner_id, title=EXCLUDED.title""",
+            ev.chat.id, ev.from_user.id, ev.chat.title,
+        )
+        await safe_send(
+            ev.from_user.id,
+            f"👥 Men «{esc(ev.chat.title)}» guruhiga qo'shildim.\n"
+            "Guruhdagi tahrirlangan xabarlar haqida sizga xabar beraman. "
+            "Buning uchun meni <b>admin</b> qiling va BotFather'da Group Privacy "
+            "o'chirilgan bo'lishi kerak.\nMuhim: avval menga /start yozgan bo'lishingiz kerak.",
+        )
+    elif status in ("left", "kicked"):
+        await pool.execute("DELETE FROM group_owners WHERE chat_id=$1", ev.chat.id)
+
+
+async def group_owner(chat_id: int) -> int | None:
+    return await pool.fetchval("SELECT owner_id FROM group_owners WHERE chat_id=$1", chat_id)
+
+
+# ---------- Buyruqlar ----------
+@dp.message(CommandStart(), F.chat.type == "private")
+async def on_start(m: Message):
+    me = await bot.me()
+    await m.answer(
+        "👋 Salom! Men xabarlar monitoringi botiman.\n\n"
+        "<b>Nima qilaman:</b> chatlaringizda kimdir xabarni tahrirlasa yoki "
+        "o'chirsa, sizga kim, qachon, eski va yangi matn bilan xabar beraman.\n\n"
+        "<b>Shaxsiy chatlar</b> (Telegram Premium kerak):\n"
+        f"Sozlamalar → Telegram Business → Chatbots → <code>@{me.username}</code> ni qo'shing.\n\n"
+        "<b>Guruhlar:</b> meni guruhga qo'shib admin qiling. Guruhda faqat tahrirlar "
+        "kuzatiladi, o'chirilganini Telegram botga bildirmaydi.\n\n"
+        f"🔒 <b>Maxfiylik:</b> xabarlar {RETENTION_DAYS} kun saqlanadi va faqat sizga "
+        "ko'rsatiladi. /delete_my_data buyrug'i barcha saqlangan ma'lumotlaringizni o'chiradi.\n"
+        "⚠️ Suhbatdoshlaringiz kuzatilayotganini bilmasligi mumkin. Botdan o'z chatlaringizda, "
+        "qonun va odob doirasida foydalaning."
+    )
+
+
+@dp.message(Command("delete_my_data"), F.chat.type == "private")
+async def on_delete_data(m: Message):
+    r = await pool.execute("DELETE FROM messages WHERE owner_id=$1", m.from_user.id)
+    await m.answer(f"🧹 Saqlangan xabarlaringiz o'chirildi ({r}).")
+
+
+@dp.message(Command("stats"), F.chat.type == "private")
+async def on_stats(m: Message):
+    if m.from_user.id != ADMIN_ID:
+        return
+    users = await pool.fetchval("SELECT COUNT(DISTINCT owner_id) FROM connections WHERE enabled")
+    groups = await pool.fetchval("SELECT COUNT(*) FROM group_owners")
+    msgs = await pool.fetchval("SELECT COUNT(*) FROM messages")
+    await m.answer(f"📊 Ulangan foydalanuvchilar: {users}\nGuruhlar: {groups}\nSaqlangan xabarlar: {msgs}")
 
 
 @dp.message()
 async def on_group_message(m: Message):
     if m.chat.type in ("group", "supergroup"):
-        await save(m)
+        owner = await group_owner(m.chat.id)
+        if owner:
+            await save(owner, m)
 
 
 @dp.edited_message()
 async def on_group_edit(m: Message):
     if m.chat.type in ("group", "supergroup"):
-        await notify_edit(m)
+        owner = await group_owner(m.chat.id)
+        if owner:
+            await notify_edit(owner, m)
+
+
+# ---------- Ishga tushirish ----------
+async def cleanup_loop():
+    while True:
+        try:
+            await pool.execute(
+                "DELETE FROM messages WHERE created_at < now() - make_interval(days => $1)",
+                RETENTION_DAYS,
+            )
+        except Exception as e:
+            log.error("Tozalashda xato: %s", e)
+        await asyncio.sleep(6 * 3600)
 
 
 async def start_health_server():
@@ -182,18 +331,26 @@ async def main():
     global pool
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
     await pool.execute(
-        """CREATE TABLE IF NOT EXISTS msgs (
-            chat_id BIGINT, message_id BIGINT, chat_title TEXT,
-            user_id BIGINT, user_name TEXT, username TEXT,
-            text TEXT, kind TEXT, file_id TEXT, sent_at TEXT,
-            PRIMARY KEY (chat_id, message_id))""")
+        """CREATE TABLE IF NOT EXISTS messages (
+            owner_id BIGINT, chat_id BIGINT, message_id BIGINT, chat_title TEXT,
+            user_id BIGINT, user_name TEXT, username TEXT, text TEXT, kind TEXT,
+            file_id TEXT, sent_at TEXT, created_at TIMESTAMPTZ DEFAULT now(),
+            PRIMARY KEY (owner_id, chat_id, message_id))"""
+    )
+    await pool.execute(
+        """CREATE TABLE IF NOT EXISTS connections (
+            connection_id TEXT PRIMARY KEY, owner_id BIGINT, user_name TEXT,
+            enabled BOOLEAN, created_at TIMESTAMPTZ DEFAULT now())"""
+    )
+    await pool.execute(
+        """CREATE TABLE IF NOT EXISTS group_owners (
+            chat_id BIGINT PRIMARY KEY, owner_id BIGINT, title TEXT)"""
+    )
+    await pool.execute("CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created_at)")
     await start_health_server()
     me = await bot.get_me()
     log.info("Bot started as @%s (id=%s)", me.username, me.id)
-    try:
-        await bot.send_message(OWNER_ID, f"✅ Bot ishga tushdi: @{me.username}")
-    except Exception as e:
-        log.error("Owner'ga xabar yuborib bo'lmadi: %s", e)
+    asyncio.create_task(cleanup_loop())
     await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
