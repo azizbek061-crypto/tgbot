@@ -2,7 +2,7 @@ services:
   - type: web
     name: telegram-monitor-bot
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python monitor_bot.py
     healthCheckPath: /healthz
@@ -19,4 +19,4 @@ services:
           property: connectionString
 databases:
   - name: monitor-db
-    plan: basic-256mb
+    plan: free
