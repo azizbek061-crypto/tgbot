@@ -17,7 +17,11 @@ from anthropic import AsyncAnthropic
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ContentType, ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BusinessConnection,
     BusinessMessagesDeleted,
@@ -41,7 +45,7 @@ bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 ai_client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
 AI_MODEL = os.environ.get("AI_MODEL", "claude-haiku-5-5")
-dp = Dispatcher()
+dp = Dispatcher(storage=MemoryStorage())
 pool: asyncpg.Pool = None  # type: ignore
 conn_cache: dict[str, int] = {}
 
@@ -409,6 +413,16 @@ async def maybe_autoreply(owner_id: int, chat_id: int, incoming_text: str = ""):
         )
 
 
+class PhotoRotateStates(StatesGroup):
+    waiting_minutes = State()
+    waiting_count = State()
+    waiting_photos = State()
+
+
+async def my_connection_id(owner_id: int) -> str | None:
+    return await connection_id_of(owner_id)
+
+
 async def connection_id_of(owner_id: int):
     return await pool.fetchval(
         "SELECT connection_id FROM connections WHERE owner_id=$1 AND enabled "
@@ -439,6 +453,7 @@ async def on_start(m: Message):
         f"Sozlamalar → Telegram Business → Chatbots → <code>@{me.username}</code> ni qo'shing.\n\n"
         "<b>Avtomatik javob:</b> /autoreply on bilan yoqasiz, /setreply bilan matnini yozasiz. Matnda botligingiz aniq aytilishi shart, odamlarni chalg'itish mumkin emas.\n\n"
         "<b>AI suhbat rejimi:</b> /ai_on bilan AI sizga yozgan odamlar bilan erkin suhbatlashadi (savollarga javob beradi va h.k.), lekin har doim o'zini AI yordamchi deb ko'rsatadi va sizning o'rningizga qaror bermaydi. Buning uchun ANTHROPIC_API_KEY sozlangan bo'lishi kerak. /ai_off bilan o'chiradi.\n\n"
+        "<b>Profil rasmini avtomatik almashtirish:</b> /photo buyrug'i bilan sozlaysiz (daqiqa oralig'i, rasmlar soni, so'ng rasmlarning o'zi). Business ulanishida \"Profil rasmini tahrirlash\" ruxsati yoqilgan bo'lishi shart. To'xtatish: /photo_stop, holat: /photo_status.\n\n"
         "<b>Rasmlar:</b> chatda sizga rasm kelsa, uni darrov shu yerga yuboraman (vaqt bilan o'chib ketsa ham qoladi). /photos off bilan o'chirasiz.\n\n"
         "<b>Guruhlar:</b> meni guruhga qo'shib admin qiling. Guruhda faqat tahrirlar "
         "kuzatiladi, o'chirilganini Telegram botga bildirmaydi.\n\n"
@@ -479,6 +494,108 @@ async def on_photos(m: Message):
         m.from_user.id, arg == "on",
     )
     await m.answer("✅ Rasmlar darrov yuboriladi." if arg == "on" else "❌ Rasmlarni darrov yuborish o'chirildi.")
+
+
+@dp.message(Command("photo"), F.chat.type == "private")
+async def on_photo_start(m: Message, state: FSMContext):
+    conn_id = await my_connection_id(m.from_user.id)
+    if not conn_id:
+        await m.answer(
+            "⚠️ Bu funksiya uchun avval Telegram Business orqali meni ulashingiz kerak "
+            "(Premium talab qilinadi), va ulanishda \"Profil rasmini tahrirlash\" ruxsatini "
+            "albatta yoqing, aks holda rasmni o'zgartira olmayman."
+        )
+        return
+    await state.set_state(PhotoRotateStates.waiting_minutes)
+    await m.answer(
+        "🖼 Profil rasmini avtomatik almashtirish sozlanmoqda.\n\n"
+        "Necha daqiqada bir marta rasm almashsin? Son kiriting (masalan: 30)."
+    )
+
+
+@dp.message(StateFilter(PhotoRotateStates.waiting_minutes), F.chat.type == "private")
+async def on_photo_minutes(m: Message, state: FSMContext):
+    txt = (m.text or "").strip()
+    if not txt.isdigit() or int(txt) < 1:
+        await m.answer("Iltimos, 1 yoki undan katta butun son kiriting (daqiqalarda).")
+        return
+    await state.update_data(interval_minutes=int(txt))
+    await state.set_state(PhotoRotateStates.waiting_count)
+    await m.answer("Nechta rasm aylanishini xohlaysiz? Son kiriting (masalan: 3).")
+
+
+@dp.message(StateFilter(PhotoRotateStates.waiting_count), F.chat.type == "private")
+async def on_photo_count(m: Message, state: FSMContext):
+    txt = (m.text or "").strip()
+    if not txt.isdigit() or not (1 <= int(txt) <= 20):
+        await m.answer("Iltimos, 1 dan 20 gacha butun son kiriting.")
+        return
+    count = int(txt)
+    await state.update_data(count=count, photos=[])
+    await state.set_state(PhotoRotateStates.waiting_photos)
+    await m.answer(f"Endi ketma-ket {count} ta rasm yuboring. Hozircha: 0/{count}.")
+
+
+@dp.message(StateFilter(PhotoRotateStates.waiting_photos), F.chat.type == "private", F.photo)
+async def on_photo_collect(m: Message, state: FSMContext):
+    data = await state.get_data()
+    photos: list = data.get("photos", [])
+    count = data["count"]
+    photos.append(m.photo[-1].file_id)
+    await state.update_data(photos=photos)
+    if len(photos) < count:
+        await m.answer(f"✅ Qabul qilindi. Hozircha: {len(photos)}/{count}. Yana rasm yuboring.")
+        return
+
+    interval = data["interval_minutes"]
+    conn_id = await my_connection_id(m.from_user.id)
+    await pool.execute(
+        """INSERT INTO photo_rotations (owner_id, interval_minutes, file_ids, current_index,
+                                        is_public, active, next_run)
+           VALUES ($1,$2,$3,0,FALSE,TRUE, now())
+           ON CONFLICT (owner_id) DO UPDATE SET
+               interval_minutes=EXCLUDED.interval_minutes,
+               file_ids=EXCLUDED.file_ids, current_index=0, active=TRUE, next_run=now()""",
+        m.from_user.id, interval, photos,
+    )
+    await state.clear()
+    await m.answer(
+        f"✅ Tayyor! Profil rasmi endi har {interval} daqiqada {count} ta rasm orasida "
+        "avtomatik almashib turadi.\n"
+        "To'xtatish: /photo_stop\nHolatni ko'rish: /photo_status\n\n"
+        "⚠️ Bu uchun Business ulanishida \"Profil rasmini tahrirlash\" ruxsati yoqilgan "
+        "bo'lishi shart, aks holda birinchi urinishda xato kelib, sizga xabar beraman."
+    )
+
+
+@dp.message(StateFilter(PhotoRotateStates.waiting_photos), F.chat.type == "private")
+async def on_photo_collect_wrong_type(m: Message):
+    await m.answer("Iltimos, rasm (photo) yuboring, boshqa turdagi fayl emas.")
+
+
+@dp.message(Command("photo_stop"), F.chat.type == "private")
+async def on_photo_stop(m: Message, state: FSMContext):
+    await state.clear()
+    r = await pool.execute(
+        "UPDATE photo_rotations SET active=FALSE WHERE owner_id=$1", m.from_user.id
+    )
+    await m.answer("🛑 Profil rasmini avtomatik almashtirish to'xtatildi." if "UPDATE 0" not in r
+                   else "Sizda faol rotatsiya topilmadi.")
+
+
+@dp.message(Command("photo_status"), F.chat.type == "private")
+async def on_photo_status(m: Message):
+    row = await pool.fetchrow(
+        "SELECT * FROM photo_rotations WHERE owner_id=$1", m.from_user.id
+    )
+    if not row:
+        await m.answer("Hozircha profil rasmini almashtirish sozlanmagan. /photo bilan boshlang.")
+        return
+    status = "faol ✅" if row["active"] else "to'xtatilgan ⛔"
+    await m.answer(
+        f"Holat: {status}\nOraliq: {row['interval_minutes']} daqiqa\n"
+        f"Rasmlar soni: {len(row['file_ids'])}\nNavbatdagi rasm: {row['current_index']+1}"
+    )
 
 
 @dp.message(Command("autoreply"), F.chat.type == "private")
@@ -610,6 +727,52 @@ async def cleanup_loop():
         await asyncio.sleep(6 * 3600)
 
 
+async def photo_rotation_loop():
+    from aiogram.types import InputProfilePhotoStatic
+    while True:
+        try:
+            due = await pool.fetch(
+                "SELECT * FROM photo_rotations WHERE active AND next_run <= now()"
+            )
+            for row in due:
+                owner_id = row["owner_id"]
+                conn_id = await my_connection_id(owner_id)
+                if not conn_id:
+                    # ulanish o'chgan bo'lsa, rotatsiyani ham to'xtatamiz
+                    await pool.execute(
+                        "UPDATE photo_rotations SET active=FALSE WHERE owner_id=$1", owner_id
+                    )
+                    continue
+                files = row["file_ids"]
+                idx = row["current_index"] % len(files)
+                try:
+                    await bot.set_business_account_profile_photo(
+                        business_connection_id=conn_id,
+                        photo=InputProfilePhotoStatic(photo=files[idx]),
+                        is_public=row["is_public"],
+                    )
+                except TelegramBadRequest as e:
+                    log.warning("Profil rasmini o'rnatib bo'lmadi (owner=%s): %s", owner_id, e)
+                    await safe_send(
+                        owner_id,
+                        "⚠️ Profil rasmini avtomatik almashtirishda xato: "
+                        + esc(str(e))
+                        + "\nBusiness ulanishida \"Profil rasmini tahrirlash\" ruxsati "
+                          "yoqilganini tekshiring. Rotatsiyani /photo_stop bilan to'xtatishingiz mumkin.",
+                    )
+                except Exception as e:
+                    log.warning("Profil rasmini o'rnatishda kutilmagan xato: %s", e)
+                await pool.execute(
+                    """UPDATE photo_rotations SET current_index=$2,
+                       next_run = now() + make_interval(mins => interval_minutes)
+                       WHERE owner_id=$1""",
+                    owner_id, (idx + 1) % len(files),
+                )
+        except Exception as e:
+            log.error("Rotatsiya tsiklida xato: %s", e)
+        await asyncio.sleep(30)
+
+
 async def start_health_server():
     app = web.Application()
     app.router.add_get("/healthz", lambda r: web.Response(text="ok"))
@@ -639,6 +802,16 @@ async def main():
             chat_id BIGINT PRIMARY KEY, owner_id BIGINT, title TEXT)"""
     )
     await pool.execute(
+        """CREATE TABLE IF NOT EXISTS photo_rotations (
+            owner_id BIGINT PRIMARY KEY,
+            interval_minutes INT NOT NULL,
+            file_ids TEXT[] NOT NULL,
+            current_index INT NOT NULL DEFAULT 0,
+            is_public BOOLEAN NOT NULL DEFAULT FALSE,
+            active BOOLEAN NOT NULL DEFAULT TRUE,
+            next_run TIMESTAMPTZ NOT NULL DEFAULT now())"""
+    )
+    await pool.execute(
         """CREATE TABLE IF NOT EXISTS ai_history (
             id BIGSERIAL PRIMARY KEY, owner_id BIGINT, chat_id BIGINT,
             role TEXT, content TEXT, created_at TIMESTAMPTZ DEFAULT now())"""
@@ -663,6 +836,7 @@ async def main():
     me = await bot.get_me()
     log.info("Bot started as @%s (id=%s)", me.username, me.id)
     asyncio.create_task(cleanup_loop())
+    asyncio.create_task(photo_rotation_loop())
     await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
