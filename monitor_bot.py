@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import asyncpg
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram.enums import ContentType, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BusinessConnection,
@@ -124,6 +124,11 @@ async def notify_edit(owner_id: int, m: Message):
         + f"🕐 Tahrirlangan: {edited_at}\n\n<b>Eski:</b> {esc(old_text)}\n"
           f"<b>Yangi:</b> {esc(new['text'])}",
     )
+    if new["file_id"] and (not old or old["file_id"] != new["file_id"]):
+        try:
+            await getattr(bot, f"send_{new['kind']}")(owner_id, new["file_id"])
+        except Exception as e:
+            log.warning("Tahrirlangan mediani yuborib bo'lmadi: %s", e)
     await save(owner_id, m)
 
 
@@ -186,8 +191,41 @@ async def on_connection(c: BusinessConnection):
 @dp.business_message()
 async def on_business_message(m: Message):
     owner = await owner_of(m.business_connection_id)
-    if owner:
-        await save(owner, m)
+    if not owner:
+        return
+    await save(owner, m)
+    # o'zingiz yozgan xabarlar haqida bildirishnoma kerak emas
+    if m.from_user and m.from_user.id == owner:
+        return
+    await maybe_autoreply(owner, m.chat.id)
+    d = extract(m)
+    head = header("📸", "Rasm keldi", d["chat_title"], d["user_id"], d["user_name"],
+                  d["username"], d["sent_at"])
+
+    # mazmunini botga bermaydigan xabar (masalan, bir martalik media)
+    if m.content_type == ContentType.UNKNOWN:
+        await safe_send(
+            owner,
+            header("⏱", "Maxsus xabar keldi", d["chat_title"], d["user_id"],
+                   d["user_name"], d["username"], d["sent_at"])
+            + "\nBu xabarning mazmunini Telegram botlarga bermaydi (bir martalik yoki "
+              "vaqtli media bo'lishi mumkin), shuning uchun uni ko'rsata olmayman.",
+        )
+        return
+
+    if m.photo and await forward_enabled(owner):
+        if m.has_protected_content:
+            await safe_send(
+                owner,
+                head + "\n🔒 Rasm himoyalangan (saqlash/yuborish taqiqlangan), "
+                       "shuning uchun uni ko'chirmayman.",
+            )
+            return
+        cap = head + (f"\n💬 {esc(d['text'])[:300]}" if d["text"] else "")
+        try:
+            await bot.send_photo(owner, m.photo[-1].file_id, caption=cap)
+        except Exception as e:
+            log.warning("Rasmni yuborib bo'lmadi: %s", e)
 
 
 @dp.edited_business_message()
@@ -250,6 +288,52 @@ async def on_my_chat_member(ev: ChatMemberUpdated):
         await pool.execute("DELETE FROM group_owners WHERE chat_id=$1", ev.chat.id)
 
 
+async def get_settings(owner_id: int):
+    row = await pool.fetchrow(
+        "SELECT autoreply_on, autoreply_text, autoreply_cooldown_min "
+        "FROM user_settings WHERE owner_id=$1", owner_id
+    )
+    if row:
+        return row["autoreply_on"], row["autoreply_text"], row["autoreply_cooldown_min"]
+    return False, "Salom! Bu avtomatik javob: men botman, xabaringizni egasi ko'radi va tez orada javob beradi.", 60
+
+
+async def maybe_autoreply(owner_id: int, chat_id: int):
+    on, text, cooldown = await get_settings(owner_id)
+    if not on:
+        return
+    last = await pool.fetchval(
+        "SELECT sent_at FROM autoreply_sent WHERE owner_id=$1 AND chat_id=$2",
+        owner_id, chat_id,
+    )
+    if last and (datetime.now(last.tzinfo) - last).total_seconds() < cooldown * 60:
+        return
+    try:
+        await bot.send_message(chat_id, text, business_connection_id=await connection_id_of(owner_id))
+    except Exception as e:
+        log.warning("Avtojavob yuborib bo'lmadi: %s", e)
+        return
+    await pool.execute(
+        """INSERT INTO autoreply_sent (owner_id, chat_id, sent_at) VALUES ($1,$2,now())
+           ON CONFLICT (owner_id, chat_id) DO UPDATE SET sent_at=now()""",
+        owner_id, chat_id,
+    )
+
+
+async def connection_id_of(owner_id: int):
+    return await pool.fetchval(
+        "SELECT connection_id FROM connections WHERE owner_id=$1 AND enabled "
+        "ORDER BY created_at DESC LIMIT 1", owner_id,
+    )
+
+
+async def forward_enabled(owner_id: int) -> bool:
+    val = await pool.fetchval(
+        "SELECT forward_photos FROM user_settings WHERE owner_id=$1", owner_id
+    )
+    return True if val is None else val
+
+
 async def group_owner(chat_id: int) -> int | None:
     return await pool.fetchval("SELECT owner_id FROM group_owners WHERE chat_id=$1", chat_id)
 
@@ -264,6 +348,8 @@ async def on_start(m: Message):
         "o'chirsa, sizga kim, qachon, eski va yangi matn bilan xabar beraman.\n\n"
         "<b>Shaxsiy chatlar</b> (Telegram Premium kerak):\n"
         f"Sozlamalar → Telegram Business → Chatbots → <code>@{me.username}</code> ni qo'shing.\n\n"
+        "<b>Avtomatik javob:</b> /autoreply on bilan yoqasiz, /setreply bilan matnini yozasiz. Matnda botligingiz aniq aytilishi shart, odamlarni chalg'itish mumkin emas.\n\n"
+        "<b>Rasmlar:</b> chatda sizga rasm kelsa, uni darrov shu yerga yuboraman (vaqt bilan o'chib ketsa ham qoladi). /photos off bilan o'chirasiz.\n\n"
         "<b>Guruhlar:</b> meni guruhga qo'shib admin qiling. Guruhda faqat tahrirlar "
         "kuzatiladi, o'chirilganini Telegram botga bildirmaydi.\n\n"
         f"🔒 <b>Maxfiylik:</b> xabarlar {RETENTION_DAYS} kun saqlanadi va faqat sizga "
@@ -287,6 +373,88 @@ async def on_stats(m: Message):
     groups = await pool.fetchval("SELECT COUNT(*) FROM group_owners")
     msgs = await pool.fetchval("SELECT COUNT(*) FROM messages")
     await m.answer(f"📊 Ulangan foydalanuvchilar: {users}\nGuruhlar: {groups}\nSaqlangan xabarlar: {msgs}")
+
+
+@dp.message(Command("photos"), F.chat.type == "private")
+async def on_photos(m: Message):
+    arg = (m.text or "").split(maxsplit=1)[1:] or [""]
+    arg = arg[0].strip().lower()
+    if arg not in ("on", "off"):
+        state = "yoqilgan ✅" if await forward_enabled(m.from_user.id) else "o'chirilgan ❌"
+        await m.answer(f"Rasmlarni darrov yuborish: {state}\nO'zgartirish: /photos on yoki /photos off")
+        return
+    await pool.execute(
+        """INSERT INTO user_settings (owner_id, forward_photos) VALUES ($1,$2)
+           ON CONFLICT (owner_id) DO UPDATE SET forward_photos=EXCLUDED.forward_photos""",
+        m.from_user.id, arg == "on",
+    )
+    await m.answer("✅ Rasmlar darrov yuboriladi." if arg == "on" else "❌ Rasmlarni darrov yuborish o'chirildi.")
+
+
+@dp.message(Command("autoreply"), F.chat.type == "private")
+async def on_autoreply(m: Message):
+    arg = (m.text or "").split(maxsplit=1)[1:] or [""]
+    arg = arg[0].strip().lower()
+    if arg not in ("on", "off"):
+        on, text, cd = await get_settings(m.from_user.id)
+        await m.answer(
+            f"Avtomatik javob: {'yoqilgan ✅' if on else 'o`chirilgan ❌'}\n"
+            f"Matn: {esc(text)}\nTakrorlanish oralig'i: {cd} daqiqa\n\n"
+            "Boshqarish: /autoreply on, /autoreply off\n"
+            "Matnni o'zgartirish: /setreply <matn>\n"
+            "Oraliqni o'zgartirish: /cooldown <daqiqa>"
+        )
+        return
+    await pool.execute(
+        """INSERT INTO user_settings (owner_id, autoreply_on) VALUES ($1,$2)
+           ON CONFLICT (owner_id) DO UPDATE SET autoreply_on=EXCLUDED.autoreply_on""",
+        m.from_user.id, arg == "on",
+    )
+    if arg == "on":
+        await m.answer(
+            "✅ Avtomatik javob yoqildi.\n"
+            "⚠️ Matningizda botligingiz aniq aytilgan bo'lsin, odamlarni chalg'itmang. "
+            "Matnni /setreply bilan o'zgartirasiz."
+        )
+    else:
+        await m.answer("❌ Avtomatik javob o'chirildi.")
+
+
+@dp.message(Command("setreply"), F.chat.type == "private")
+async def on_setreply(m: Message):
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await m.answer("Matn kiriting: /setreply Salom! Men botman, xabaringiz yetib bordi.")
+        return
+    text = parts[1].strip()
+    if "bot" not in text.lower() and "avtomatik" not in text.lower():
+        await m.answer(
+            "⚠️ Matningizda sizning o'rningizga bot javob berayotgani aniq aytilishi kerak "
+            "(masalan, \"men botman\" yoki \"avtomatik javob\" so'zlari bilan). Matnni shunga "
+            "moslab qayta yuboring."
+        )
+        return
+    await pool.execute(
+        """INSERT INTO user_settings (owner_id, autoreply_text) VALUES ($1,$2)
+           ON CONFLICT (owner_id) DO UPDATE SET autoreply_text=EXCLUDED.autoreply_text""",
+        m.from_user.id, text,
+    )
+    await m.answer("✅ Avtomatik javob matni saqlandi:\n\n" + esc(text))
+
+
+@dp.message(Command("cooldown"), F.chat.type == "private")
+async def on_cooldown(m: Message):
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await m.answer("Daqiqalarda son kiriting: /cooldown 60")
+        return
+    minutes = max(1, int(parts[1].strip()))
+    await pool.execute(
+        """INSERT INTO user_settings (owner_id, autoreply_cooldown_min) VALUES ($1,$2)
+           ON CONFLICT (owner_id) DO UPDATE SET autoreply_cooldown_min=EXCLUDED.autoreply_cooldown_min""",
+        m.from_user.id, minutes,
+    )
+    await m.answer(f"✅ Bitta chatga avtomatik javob endi har {minutes} daqiqada bir marta yuboriladi.")
 
 
 @dp.message()
@@ -345,6 +513,18 @@ async def main():
     await pool.execute(
         """CREATE TABLE IF NOT EXISTS group_owners (
             chat_id BIGINT PRIMARY KEY, owner_id BIGINT, title TEXT)"""
+    )
+    await pool.execute(
+        """CREATE TABLE IF NOT EXISTS user_settings (
+            owner_id BIGINT PRIMARY KEY, forward_photos BOOLEAN DEFAULT TRUE,
+            autoreply_on BOOLEAN DEFAULT FALSE,
+            autoreply_text TEXT DEFAULT 'Salom! Bu avtomatik javob: men botman, xabaringizni egasi ko''radi va tez orada javob beradi.',
+            autoreply_cooldown_min INT DEFAULT 60)"""
+    )
+    await pool.execute(
+        """CREATE TABLE IF NOT EXISTS autoreply_sent (
+            owner_id BIGINT, chat_id BIGINT, sent_at TIMESTAMPTZ DEFAULT now(),
+            PRIMARY KEY (owner_id, chat_id))"""
     )
     await pool.execute("CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created_at)")
     await start_health_server()
