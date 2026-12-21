@@ -23,6 +23,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    BufferedInputFile,
     BusinessConnection,
     BusinessMessagesDeleted,
     ChatMemberUpdated,
@@ -539,24 +540,32 @@ async def on_photo_count(m: Message, state: FSMContext):
 @dp.message(StateFilter(PhotoRotateStates.waiting_photos), F.chat.type == "private", F.photo)
 async def on_photo_collect(m: Message, state: FSMContext):
     data = await state.get_data()
-    photos: list = data.get("photos", [])
+    blob_ids: list = data.get("blob_ids", [])
     count = data["count"]
-    photos.append(m.photo[-1].file_id)
-    await state.update_data(photos=photos)
-    if len(photos) < count:
-        await m.answer(f"✅ Qabul qilindi. Hozircha: {len(photos)}/{count}. Yana rasm yuboring.")
+
+    # Profil rasmini o'rnatish uchun Telegram file_id'ni qabul qilmaydi, shuning uchun
+    # rasmning haqiqiy baytlarini yuklab olib, o'zimiz bazada saqlaymiz.
+    buf = await bot.download(m.photo[-1].file_id)
+    img_bytes = buf.read()
+    blob_id = await pool.fetchval(
+        "INSERT INTO photo_blobs (owner_id, data) VALUES ($1,$2) RETURNING id",
+        m.from_user.id, img_bytes,
+    )
+    blob_ids.append(blob_id)
+    await state.update_data(blob_ids=blob_ids)
+    if len(blob_ids) < count:
+        await m.answer(f"✅ Qabul qilindi. Hozircha: {len(blob_ids)}/{count}. Yana rasm yuboring.")
         return
 
     interval = data["interval_minutes"]
-    conn_id = await my_connection_id(m.from_user.id)
     await pool.execute(
-        """INSERT INTO photo_rotations (owner_id, interval_minutes, file_ids, current_index,
+        """INSERT INTO photo_rotations (owner_id, interval_minutes, blob_ids, current_index,
                                         is_public, active, next_run)
            VALUES ($1,$2,$3,0,FALSE,TRUE, now())
            ON CONFLICT (owner_id) DO UPDATE SET
                interval_minutes=EXCLUDED.interval_minutes,
-               file_ids=EXCLUDED.file_ids, current_index=0, active=TRUE, next_run=now()""",
-        m.from_user.id, interval, photos,
+               blob_ids=EXCLUDED.blob_ids, current_index=0, active=TRUE, next_run=now()""",
+        m.from_user.id, interval, blob_ids,
     )
     await state.clear()
     await m.answer(
@@ -594,7 +603,7 @@ async def on_photo_status(m: Message):
     status = "faol ✅" if row["active"] else "to'xtatilgan ⛔"
     await m.answer(
         f"Holat: {status}\nOraliq: {row['interval_minutes']} daqiqa\n"
-        f"Rasmlar soni: {len(row['file_ids'])}\nNavbatdagi rasm: {row['current_index']+1}"
+        f"Rasmlar soni: {len(row['blob_ids'])}\nNavbatdagi rasm: {row['current_index']+1}"
     )
 
 
@@ -743,12 +752,17 @@ async def photo_rotation_loop():
                         "UPDATE photo_rotations SET active=FALSE WHERE owner_id=$1", owner_id
                     )
                     continue
-                files = row["file_ids"]
-                idx = row["current_index"] % len(files)
+                blobs = row["blob_ids"]
+                idx = row["current_index"] % len(blobs)
                 try:
+                    img_bytes = await pool.fetchval(
+                        "SELECT data FROM photo_blobs WHERE id=$1", blobs[idx]
+                    )
                     await bot.set_business_account_profile_photo(
                         business_connection_id=conn_id,
-                        photo=InputProfilePhotoStatic(photo=files[idx]),
+                        photo=InputProfilePhotoStatic(
+                            photo=BufferedInputFile(img_bytes, filename="profile.jpg")
+                        ),
                         is_public=row["is_public"],
                     )
                 except TelegramBadRequest as e:
@@ -766,7 +780,7 @@ async def photo_rotation_loop():
                     """UPDATE photo_rotations SET current_index=$2,
                        next_run = now() + make_interval(mins => interval_minutes)
                        WHERE owner_id=$1""",
-                    owner_id, (idx + 1) % len(files),
+                    owner_id, (idx + 1) % len(blobs),
                 )
         except Exception as e:
             log.error("Rotatsiya tsiklida xato: %s", e)
@@ -802,15 +816,28 @@ async def main():
             chat_id BIGINT PRIMARY KEY, owner_id BIGINT, title TEXT)"""
     )
     await pool.execute(
+        """CREATE TABLE IF NOT EXISTS photo_blobs (
+            id BIGSERIAL PRIMARY KEY, owner_id BIGINT, data BYTEA NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT now())"""
+    )
+    await pool.execute(
         """CREATE TABLE IF NOT EXISTS photo_rotations (
             owner_id BIGINT PRIMARY KEY,
             interval_minutes INT NOT NULL,
-            file_ids TEXT[] NOT NULL,
+            blob_ids BIGINT[] NOT NULL,
             current_index INT NOT NULL DEFAULT 0,
             is_public BOOLEAN NOT NULL DEFAULT FALSE,
             active BOOLEAN NOT NULL DEFAULT TRUE,
             next_run TIMESTAMPTZ NOT NULL DEFAULT now())"""
     )
+    # eski versiyadan qolgan ustunni moslashtirish (agar mavjud bo'lsa)
+    await pool.execute(
+        "ALTER TABLE photo_rotations ADD COLUMN IF NOT EXISTS blob_ids BIGINT[]"
+    )
+    try:
+        await pool.execute("ALTER TABLE photo_rotations ALTER COLUMN file_ids DROP NOT NULL")
+    except Exception:
+        pass  # file_ids ustuni umuman mavjud bo'lmasligi mumkin, bu normal
     await pool.execute(
         """CREATE TABLE IF NOT EXISTS ai_history (
             id BIGSERIAL PRIMARY KEY, owner_id BIGINT, chat_id BIGINT,
@@ -843,3 +870,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
