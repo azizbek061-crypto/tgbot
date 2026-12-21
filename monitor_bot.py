@@ -401,8 +401,8 @@ async def on_autoreply(m: Message):
             f"Avtomatik javob: {'yoqilgan ✅' if on else 'o`chirilgan ❌'}\n"
             f"Matn: {esc(text)}\nTakrorlanish oralig'i: {cd} daqiqa\n\n"
             "Boshqarish: /autoreply on, /autoreply off\n"
-            "Matnni o'zgartirish: /setreply <matn>\n"
-            "Oraliqni o'zgartirish: /cooldown <daqiqa>"
+            "Matnni o'zgartirish: /setreply so'ngra matn\n"
+            "Oraliqni o'zgartirish: /cooldown so'ngra daqiqa soni"
         )
         return
     await pool.execute(
@@ -424,7 +424,7 @@ async def on_autoreply(m: Message):
 async def on_setreply(m: Message):
     parts = (m.text or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await m.answer("Matn kiriting: /setreply Salom! Men botman, xabaringiz yetib bordi.")
+        await m.answer("Matn kiriting, masalan: /setreply Salom! Men botman, xabaringiz yetib bordi.")
         return
     text = parts[1].strip()
     if "bot" not in text.lower() and "avtomatik" not in text.lower():
@@ -446,7 +446,7 @@ async def on_setreply(m: Message):
 async def on_cooldown(m: Message):
     parts = (m.text or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip().isdigit():
-        await m.answer("Daqiqalarda son kiriting: /cooldown 60")
+        await m.answer("Daqiqalarda son kiriting, masalan: /cooldown 60")
         return
     minutes = max(1, int(parts[1].strip()))
     await pool.execute(
