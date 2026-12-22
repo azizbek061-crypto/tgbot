@@ -9,7 +9,7 @@ import asyncio
 import html
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import asyncpg
@@ -92,6 +92,39 @@ def extract(m: Message) -> dict:
     )
 
 
+async def check_identity_change(owner_id: int, user_id: int | None, full_name: str, username: str | None):
+    if not user_id:
+        return
+    row = await pool.fetchrow(
+        "SELECT full_name, username FROM known_users WHERE owner_id=$1 AND user_id=$2",
+        owner_id, user_id,
+    )
+    if row is None:
+        await pool.execute(
+            """INSERT INTO known_users (owner_id, user_id, full_name, username)
+               VALUES ($1,$2,$3,$4)""",
+            owner_id, user_id, full_name, username,
+        )
+        return
+    changes = []
+    if row["full_name"] != full_name:
+        changes.append(f"Ism: {esc(row['full_name'])} → {esc(full_name)}")
+    if row["username"] != username:
+        old_u = f"@{esc(row['username'])}" if row["username"] else "yo'q"
+        new_u = f"@{esc(username)}" if username else "yo'q"
+        changes.append(f"Username: {old_u} → {new_u}")
+    if changes:
+        await safe_send(
+            owner_id,
+            "✏️ <b>Profil o'zgardi</b>\n👤 ID: " + str(user_id) + "\n" + "\n".join(changes),
+        )
+        await pool.execute(
+            """UPDATE known_users SET full_name=$3, username=$4, updated_at=now()
+               WHERE owner_id=$1 AND user_id=$2""",
+            owner_id, user_id, full_name, username,
+        )
+
+
 async def save(owner_id: int, m: Message):
     d = extract(m)
     await pool.execute(
@@ -103,6 +136,8 @@ async def save(owner_id: int, m: Message):
         owner_id, d["chat_id"], d["message_id"], d["chat_title"], d["user_id"],
         d["user_name"], d["username"], d["text"], d["kind"], d["file_id"], d["sent_at"],
     )
+    if m.from_user and not m.from_user.is_bot:
+        await check_identity_change(owner_id, d["user_id"], d["user_name"], d["username"])
 
 
 async def get(owner_id: int, chat_id: int, message_id: int):
@@ -454,6 +489,9 @@ async def on_start(m: Message):
         f"Sozlamalar → Telegram Business → Chatbots → <code>@{me.username}</code> ni qo'shing.\n\n"
         "<b>Avtomatik javob:</b> /autoreply on bilan yoqasiz, /setreply bilan matnini yozasiz. Matnda botligingiz aniq aytilishi shart, odamlarni chalg'itish mumkin emas.\n\n"
         "<b>AI suhbat rejimi:</b> /ai_on bilan AI sizga yozgan odamlar bilan erkin suhbatlashadi (savollarga javob beradi va h.k.), lekin har doim o'zini AI yordamchi deb ko'rsatadi va sizning o'rningizga qaror bermaydi. Buning uchun ANTHROPIC_API_KEY sozlangan bo'lishi kerak. /ai_off bilan o'chiradi.\n\n"
+        "<b>Statistika:</b> /stats — oxirgi 7 kunlik shaxsiy statistikangiz (eng faol yozuvchilar, eng faol soatlar). Har kuni soat 9:00 da avtomatik kunlik hisobot ham keladi.\n\n"
+        "<b>Profil o'zgarishi:</b> kimdir ismini yoki username'ini o'zgartirsa, sizga avtomatik xabar beraman (guruh va shaxsiy suhbatlarda).\n\n"
+        "<b>Guruh a'zolari:</b> guruhga kimdir qo'shilsa yoki undan chiqsa, sizga xabar beraman.\n\n"
         "<b>Profil rasmini avtomatik almashtirish:</b> /photo buyrug'i bilan sozlaysiz (daqiqa oralig'i, rasmlar soni, so'ng rasmlarning o'zi). Business ulanishida \"Profil rasmini tahrirlash\" ruxsati yoqilgan bo'lishi shart. To'xtatish: /photo_stop, holat: /photo_status.\n\n"
         "<b>Rasmlar:</b> chatda sizga rasm kelsa, uni darrov shu yerga yuboraman (vaqt bilan o'chib ketsa ham qoladi). /photos off bilan o'chirasiz.\n\n"
         "<b>Guruhlar:</b> meni guruhga qo'shib admin qiling. Guruhda faqat tahrirlar "
@@ -471,14 +509,71 @@ async def on_delete_data(m: Message):
     await m.answer(f"🧹 Saqlangan xabarlaringiz o'chirildi ({r}).")
 
 
-@dp.message(Command("stats"), F.chat.type == "private")
-async def on_stats(m: Message):
+@dp.message(Command("admin_stats"), F.chat.type == "private")
+async def on_admin_stats(m: Message):
     if m.from_user.id != ADMIN_ID:
         return
     users = await pool.fetchval("SELECT COUNT(DISTINCT owner_id) FROM connections WHERE enabled")
     groups = await pool.fetchval("SELECT COUNT(*) FROM group_owners")
     msgs = await pool.fetchval("SELECT COUNT(*) FROM messages")
     await m.answer(f"📊 Ulangan foydalanuvchilar: {users}\nGuruhlar: {groups}\nSaqlangan xabarlar: {msgs}")
+
+
+def who_label(user_name: str, username: str | None) -> str:
+    return f"{esc(user_name)} (@{esc(username)})" if username else esc(user_name)
+
+
+async def build_stats_text(owner_id: int, since_interval: str, title: str) -> str:
+    total = await pool.fetchval(
+        f"SELECT COUNT(*) FROM messages WHERE owner_id=$1 AND created_at > now() - interval '{since_interval}'",
+        owner_id,
+    )
+    if not total:
+        return f"📊 <b>{title}</b>\n\nHali ma'lumot yo'q."
+    top = await pool.fetch(
+        f"""SELECT user_name, username, COUNT(*) c FROM messages
+            WHERE owner_id=$1 AND created_at > now() - interval '{since_interval}'
+            GROUP BY user_name, username ORDER BY c DESC LIMIT 5""",
+        owner_id,
+    )
+    hours = await pool.fetch(
+        f"""SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Tashkent')::int AS hr, COUNT(*) c
+            FROM messages WHERE owner_id=$1 AND created_at > now() - interval '{since_interval}'
+            GROUP BY hr ORDER BY c DESC LIMIT 3""",
+        owner_id,
+    )
+    lines = [f"📊 <b>{title}</b>", "", f"Jami xabarlar: {total}", "", "👥 Eng faol yozuvchilar:"]
+    for i, r in enumerate(top, 1):
+        lines.append(f"{i}. {who_label(r['user_name'], r['username'])} — {r['c']} ta")
+    lines.append("")
+    lines.append("🕐 Eng faol soatlar:")
+    for r in hours:
+        lines.append(f"{r['hr']:02d}:00–{r['hr']:02d}:59 — {r['c']} ta xabar")
+    return "\n".join(lines)
+
+
+@dp.message(Command("stats"), F.chat.type == "private")
+async def on_stats(m: Message):
+    text = await build_stats_text(m.from_user.id, "7 days", "Oxirgi 7 kunlik statistikangiz")
+    await m.answer(text)
+
+
+async def daily_report_loop():
+    while True:
+        now = datetime.now(TZ)
+        target = now.replace(hour=9, minute=0, second=0, microsecond=0)
+        if now >= target:
+            target += timedelta(days=1)
+        await asyncio.sleep((target - now).total_seconds())
+        try:
+            owners = await pool.fetch(
+                "SELECT DISTINCT owner_id FROM messages WHERE created_at > now() - interval '1 day'"
+            )
+            for r in owners:
+                text = await build_stats_text(r["owner_id"], "1 day", "Kunlik hisobot (so'nggi 24 soat)")
+                await safe_send(r["owner_id"], text)
+        except Exception as e:
+            log.error("Kunlik hisobotda xato: %s", e)
 
 
 @dp.message(Command("photos"), F.chat.type == "private")
@@ -707,6 +802,39 @@ async def on_cooldown(m: Message):
     await m.answer(f"✅ Bitta chatga avtomatik javob endi har {minutes} daqiqada bir marta yuboriladi.")
 
 
+@dp.message(F.chat.type.in_({"group", "supergroup"}), F.new_chat_members)
+async def on_new_chat_members(m: Message):
+    owner = await group_owner(m.chat.id)
+    if not owner:
+        return
+    for u in m.new_chat_members:
+        if u.id == bot.id:
+            continue  # botning o'zi qo'shilgani alohida (on_my_chat_member) orqali bildiriladi
+        uname = f"@{esc(u.username)}" if u.username else "yo'q"
+        await safe_send(
+            owner,
+            f"➕ <b>Guruhga qo'shildi</b>\n👤 {esc(u.full_name)} ({uname}, ID: {u.id})\n"
+            f"💬 Guruh: {esc(m.chat.title)}",
+        )
+        await check_identity_change(owner, u.id, u.full_name, u.username)
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}), F.left_chat_member)
+async def on_left_chat_member(m: Message):
+    owner = await group_owner(m.chat.id)
+    if not owner:
+        return
+    u = m.left_chat_member
+    if u.id == bot.id:
+        return
+    uname = f"@{esc(u.username)}" if u.username else "yo'q"
+    await safe_send(
+        owner,
+        f"➖ <b>Guruhdan chiqdi</b>\n👤 {esc(u.full_name)} ({uname}, ID: {u.id})\n"
+        f"💬 Guruh: {esc(m.chat.title)}",
+    )
+
+
 @dp.message()
 async def on_group_message(m: Message):
     if m.chat.type in ("group", "supergroup"):
@@ -816,6 +944,11 @@ async def main():
             chat_id BIGINT PRIMARY KEY, owner_id BIGINT, title TEXT)"""
     )
     await pool.execute(
+        """CREATE TABLE IF NOT EXISTS known_users (
+            owner_id BIGINT, user_id BIGINT, full_name TEXT, username TEXT,
+            updated_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (owner_id, user_id))"""
+    )
+    await pool.execute(
         """CREATE TABLE IF NOT EXISTS photo_blobs (
             id BIGSERIAL PRIMARY KEY, owner_id BIGINT, data BYTEA NOT NULL,
             created_at TIMESTAMPTZ DEFAULT now())"""
@@ -864,10 +997,10 @@ async def main():
     log.info("Bot started as @%s (id=%s)", me.username, me.id)
     asyncio.create_task(cleanup_loop())
     asyncio.create_task(photo_rotation_loop())
+    asyncio.create_task(daily_report_loop())
     await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
